@@ -223,6 +223,48 @@ describe('durable lead mail', () => {
     expect(jobs().every((job) => (job as { status: string }).status === 'cancelled')).toBe(true);
   });
 
+  it('screens the existing backlog while preserving sent receipts and an owner-qualified enquiry', async () => {
+    addLead('spam-held');
+    addLead('spam-partly-sent');
+    addLead('owner-approved');
+    db.prepare("UPDATE leads SET name = NULL, organization = 'Test Company', message = NULL").run();
+    db.prepare("UPDATE leads SET quality_status = 'qualified', quality_reason = 'owner_review' WHERE id = 'owner-approved'").run();
+    db.prepare("UPDATE lead_mail_outbox SET status = 'held' WHERE lead_id = 'spam-held' AND kind = 'acknowledgement'").run();
+    db.prepare("UPDATE lead_mail_outbox SET next_attempt_at = ? WHERE lead_id = 'spam-held' AND kind = 'owner_notification'").run(now + 86_400_000);
+    db.prepare(`UPDATE lead_mail_outbox SET status = 'sent', provider_id = 'accepted-before-release',
+      delivery_status = 'delivered', sent_at = ? WHERE lead_id = 'spam-partly-sent' AND kind = 'acknowledgement'`).run(now - 1000);
+    db.prepare(`INSERT INTO lead_mail_receipts (provider_id, job_id, generation, accepted_at, delivery_status)
+      VALUES ('accepted-before-release', 'lead-mail/spam-partly-sent/acknowledgement', 0, ?, 'delivered')`).run(now - 1000);
+
+    expect(await dispatchLeadMail(db, now)).toBe(2);
+    expect(messages.map((message) => message.idempotencyKey)).toEqual([
+      'lead-mail/owner-approved/acknowledgement', 'lead-mail/owner-approved/owner_notification',
+    ]);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM lead_mail_outbox WHERE status = 'cancelled'").get()).toEqual({ n: 3 });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM leads WHERE quality_status = 'flagged' AND quality_reason IS NOT NULL").get()).toEqual({ n: 2 });
+    expect(db.prepare("SELECT quality_status, quality_reason FROM leads WHERE id = 'owner-approved'").get())
+      .toEqual({ quality_status: 'qualified', quality_reason: 'owner_review' });
+    expect(db.prepare("SELECT status, delivery_status, sent_at FROM lead_mail_outbox WHERE provider_id = 'accepted-before-release'").get())
+      .toEqual({ status: 'sent', delivery_status: 'delivered', sent_at: now - 1000 });
+    expect(db.prepare("SELECT delivery_status, accepted_at FROM lead_mail_receipts WHERE provider_id = 'accepted-before-release'").get())
+      .toEqual({ delivery_status: 'delivered', accepted_at: now - 1000 });
+  });
+
+  it('rechecks a previously sent job that returns to the queue after startup', async () => {
+    addLead();
+    db.prepare("UPDATE leads SET name = NULL, organization = 'Test Company', message = NULL").run();
+    db.prepare("UPDATE lead_mail_outbox SET status = 'sent', delivery_status = 'accepted'").run();
+    expect(await dispatchLeadMail(db, now)).toBe(0);
+    db.prepare(`UPDATE lead_mail_outbox SET status = 'pending', retry_generation = 1, delivery_status = 'quota_failed'
+      WHERE kind = 'owner_notification'`).run();
+    expect(await dispatchLeadMail(db, now + 60_000)).toBe(0);
+    expect(messages).toEqual([]);
+    expect(jobs()).toEqual([
+      expect.objectContaining({ kind: 'acknowledgement', status: 'sent' }),
+      expect.objectContaining({ kind: 'owner_notification', status: 'cancelled' }),
+    ]);
+  });
+
   it('marks a permanent rejection failed without retrying it', async () => {
     addLead();
     setMailTransport(async (message) => {
