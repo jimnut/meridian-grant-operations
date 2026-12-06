@@ -4,6 +4,7 @@ import { config } from '../config';
 import type { Db } from '../db/connection';
 import { mailerConfigured, renderHtml, sendMail, type MailMessage, type MailResult } from './mailer';
 import { applyLeadMailDeliveryEvents } from './lead-mail-events';
+import { leadFlag } from './lead-quality';
 
 const MINUTE = 60_000;
 export const LEAD_MAIL_LEASE_MS = MINUTE;
@@ -59,11 +60,30 @@ export function enqueueLeadMail(db: Db, lead: Lead, now = Date.now()): void {
   }
 }
 
+type UnreviewedLead = Parameters<typeof leadFlag>[0] & { id: string };
+
+function screenUnreviewedLead(db: Db, lead: UnreviewedLead): boolean {
+  const reason = leadFlag(lead);
+  if (!reason) return false;
+  db.prepare("UPDATE leads SET quality_status = 'flagged', quality_reason = ? WHERE id = ? AND quality_status = 'unreviewed'")
+    .run(reason, lead.id);
+  return true;
+}
+
+const screenedBacklogs = new WeakSet<Db>();
+
 function claim(db: Db, now: number): Job | null {
   return db.transaction(() => {
-    db.prepare(`UPDATE lead_mail_outbox SET status = 'cancelled', lease_token = NULL, lease_until = NULL,
+    // On startup cover held and future-due jobs as well as the immediate queue.
+    if (!screenedBacklogs.has(db)) {
+      const backlog = db.prepare(`SELECT id, name, organization, message FROM leads WHERE quality_status = 'unreviewed'
+        AND id IN (SELECT lead_id FROM lead_mail_outbox WHERE status IN ('pending','held','sending'))`).all() as UnreviewedLead[];
+      for (const lead of backlog) screenUnreviewedLead(db, lead);
+    }
+    const cancelIneligible = db.prepare(`UPDATE lead_mail_outbox SET status = 'cancelled', lease_token = NULL, lease_until = NULL,
       last_error = 'lead_not_eligible' WHERE (status IN ('pending','held') OR (status = 'sending' AND lease_until <= ?)) AND lead_id IN
-      (SELECT id FROM leads WHERE quality_status IN ('flagged','spam','internal_test'))`).run(now);
+      (SELECT id FROM leads WHERE quality_status IN ('flagged','spam','internal_test'))`);
+    cancelIneligible.run(now);
     db.prepare(`UPDATE lead_mail_outbox SET status = 'held', lease_token = NULL, lease_until = NULL,
       last_error = 'recipient_hold' WHERE (status = 'pending' OR (status = 'sending' AND lease_until <= ?))
       AND recipient COLLATE NOCASE IN (SELECT email FROM lead_reply_holds)`).run(now);
@@ -75,9 +95,18 @@ function claim(db: Db, now: number): Job | null {
       (status = 'pending' AND ambiguous_since IS NOT NULL AND ambiguous_since <= @cutoff)
       OR (status = 'sending' AND lease_until <= @now AND COALESCE(ambiguous_since, attempt_started_at) <= @cutoff)`)
       .run({ cutoff: now - LEAD_MAIL_SAFE_RETRY_MS, now });
-    const job = db.prepare(`SELECT * FROM lead_mail_outbox WHERE
+    const nextJob = db.prepare(`SELECT * FROM lead_mail_outbox WHERE
       (status = 'pending' AND next_attempt_at <= @now) OR (status = 'sending' AND lease_until <= @now)
-      ORDER BY CASE kind WHEN 'acknowledgement' THEN 0 ELSE 1 END, created_at, id LIMIT 1`).get({ now }) as Job | undefined;
+      ORDER BY CASE kind WHEN 'acknowledgement' THEN 0 ELSE 1 END, created_at, id LIMIT 1`);
+    // A later provider event can requeue a previously sent job after the startup scan.
+    let job = nextJob.get({ now }) as Job | undefined;
+    while (job) {
+      const lead = db.prepare("SELECT id, name, organization, message FROM leads WHERE id = ? AND quality_status = 'unreviewed'")
+        .get(job.lead_id) as UnreviewedLead | undefined;
+      if (!lead || !screenUnreviewedLead(db, lead)) break;
+      cancelIneligible.run(now);
+      job = nextJob.get({ now }) as Job | undefined;
+    }
     if (!job) return null;
     const token = crypto.randomUUID();
     const ambiguous = job.ambiguous_since ?? (job.status === 'sending' ? job.attempt_started_at : null);
@@ -113,6 +142,7 @@ export function dispatchLeadMail(db: Db, at?: number): Promise<number> {
     let accepted = 0;
     for (let i = 0; i < 10; i += 1) {
       const job = claim(db, clock());
+      screenedBacklogs.add(db);
       if (!job) break;
       const envelope = JSON.parse(job.envelope) as MailMessage;
       // Only a definitive, authenticated quota failure advances the key. Ambiguous

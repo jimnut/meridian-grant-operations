@@ -148,6 +148,23 @@ describe('public form abuse protection', () => {
     expect(outbox).toHaveLength(2);
   });
 
+  it.each([
+    { source: 'contact', name: '', organization: 'Test Company', message: '', reason: 'empty_test_inquiry' },
+    { source: 'pricing', name: '', organization: 'Ｔｅｓｔ   Company', message: ' ', reason: 'empty_test_inquiry' },
+    { source: 'contact', name: 'ExampleAlias', organization: 'ExampleAlias', message: 'News: https://telegra.ph/example', reason: 'linked_alias_promotion' },
+    { source: 'pricing', name: 'ExampleAlias', organization: 'ExampleAlias', message: 'Bitcoin casino bonus: https://offers.example.invalid', reason: 'linked_alias_promotion' },
+  ])('quarantines $reason on $source before mail, reservations and conversion tracking', async ({ source, reason, ...fields }) => {
+    const { token, cookie } = await loadLeadForm(ctx.app, `/${source}`);
+    const result = await request(ctx.app).post('/api/public/leads').set('Cookie', cookie).type('form')
+      .send({ email: 'visitor@example.org', ...fields, source, formToken: token });
+    expect(result.status).toBe(303);
+    expect(ctx.db.prepare('SELECT quality_reason, quality_status, receipt_hash FROM leads').get())
+      .toEqual({ quality_reason: reason, quality_status: 'flagged', receipt_hash: null });
+    expect(ctx.db.prepare('SELECT COUNT(*) AS n FROM lead_mail_outbox').get()).toEqual({ n: 0 });
+    expect(ctx.db.prepare('SELECT COUNT(*) AS n FROM lead_mail_attempts').get()).toEqual({ n: 0 });
+    expect(outbox).toHaveLength(0);
+  });
+
   it('limits changed messages from the same address even with rotating connections', async () => {
     for (let i = 0; i < 4; i++) {
       const result = await submit(i, { email: i % 2 ? 'SAME@example.org' : 'same@example.org' }, `198.51.100.${i + 1}`);
@@ -215,6 +232,15 @@ describe('persistent rolling notification limits', () => {
     [{ name: 'h\u200Bttps://spam.example', organization: null, message: null }, 'identity_contains_link'],
     [{ name: 'Normal\r\nBcc: test@example.org', organization: null, message: null }, 'identity_contains_newline'],
     [{ name: 'Self Employed', organization: 'Self Employed', message: 'Please send details.' }, null],
+    [{ name: 'StudioNorth', organization: 'StudioNorth', message: 'Our work: https://studionorth.example.invalid. Demo?' }, null],
+    [{ name: 'ExampleAlias', organization: 'ExampleAlias', message: 'Подробнее: https://goo.su/example' }, 'linked_alias_promotion'],
+    [{ name: 'ExampleAlias', organization: 'ExampleAlias', message: 'Tips before your first facial at https://spa.example.invalid.' }, 'linked_alias_promotion'],
+    [{ name: 'StudioNorth', organization: 'StudioNorth', message: 'Grant report: https://telegra.ph.example.invalid/report' }, null],
+    [{ name: 'Alex', organization: 'Test Company', message: null }, null],
+    [{ name: null, organization: 'Test Company', message: 'Demo request.' }, null],
+    [{ name: null, organization: 'TEST AND RESEARCH FOUNDATION', message: null }, null],
+    [{ name: 'Siobhán O’Malley-Reyes', organization: 'Atelier Dubois & Fils', message: 'Quel tarif pour notre équipe ?' }, null],
+    [{ name: 'María', organization: 'Cerámica Artesanal Delgado', message: '¿Podemos ver una demo?' }, null],
     [{ name: 'Jane', organization: 'River Foundation', message: 'Our site is https://nonprofit.example and we need reporting help.' }, null],
     [{ name: 'Visitor', organization: 'Visitor', message: 'Ура! Ваш эксклюзивный подарок ждёт вас: www.reward.example.invalid' }, 'linked_reward_solicitation'],
     [{ name: 'Visitor', organization: 'Visitor', message: 'You have won a cash prize. h\u200Bttps://reward.example.invalid' }, 'linked_reward_solicitation'],

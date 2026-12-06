@@ -76,7 +76,7 @@ const PUBLIC_PAGES: Record<PublicInfoPath, PublicPage> = {
     eyebrow: 'Contact',
     heading: 'Talk to the people who build GrantConsole.',
     intro:
-      'Questions about a trial, a plan, importing your spreadsheet, or whether GrantConsole fits your portfolio? Send a note to the GrantConsole team. We send an automatic acknowledgement and review your questions separately.',
+      'Questions about a trial, pricing, or importing your grant spreadsheet? Tell us what you need. A short question is enough for our team to follow up.',
     body: `
       <section>
         <h2>Send a message</h2>
